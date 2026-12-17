@@ -1,0 +1,117 @@
+
+import os
+import json
+import requests
+
+from pathlib import Path
+from dotenv import load_dotenv
+from crewai.tools import BaseTool
+from pydantic import Field
+
+
+PROJECT_DIR = Path(__file__).resolve().parent.parent
+load_dotenv(PROJECT_DIR / ".env")
+
+
+class TavilySearchTool(BaseTool):
+
+    name: str = "Tavily Web Search"
+
+    description: str = (
+        "Search the internet for real Ukrainian businesses, competitors, "
+        "services, prices, market information and audience research. "
+        "Input: a specific search query. "
+        "Output: structured search results with titles, URLs, content "
+        "and relevance scores. Always verify geographic relevance."
+    )
+
+    max_results: int = Field(default=8)
+
+    def _run(self, query: str) -> str:
+
+        if not query or not query.strip():
+            return "ERROR: Search query is empty."
+
+        api_key = os.getenv("TAVILY_API_KEY")
+
+        if not api_key:
+            return "ERROR: TAVILY_API_KEY is missing in .env."
+
+        url = "https://api.tavily.com/search"
+
+        headers = {
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json"
+        }
+
+        payload = {
+            "query": query.strip(),
+            "topic": "general",
+            "search_depth": "basic",
+            "max_results": self.max_results,
+            "country": "ukraine",
+            "include_answer": False,
+            "include_raw_content": False
+        }
+
+        try:
+            response = requests.post(
+                url,
+                headers=headers,
+                json=payload,
+                timeout=60
+            )
+
+            if not response.ok:
+                return (
+                    f"ERROR: Tavily API HTTP {response.status_code}: "
+                    f"{response.text[:1500]}"
+                )
+
+            data = response.json()
+
+            results = data.get("results", [])
+
+            if not results:
+                return (
+                    "No search results found.\n"
+                    f"Query: {query}"
+                )
+
+            formatted_results = []
+
+            for index, item in enumerate(results, start=1):
+
+                formatted_results.append({
+                    "number": index,
+                    "title": item.get("title"),
+                    "url": item.get("url"),
+                    "content": item.get("content"),
+                    "score": item.get("score"),
+                    "published_date": item.get("published_date")
+                })
+
+            output = {
+                "status": "success",
+                "query": query,
+                "results_count": len(formatted_results),
+                "results": formatted_results
+            }
+
+            return json.dumps(
+                output,
+                ensure_ascii=False,
+                indent=2
+            )
+
+        except requests.exceptions.Timeout:
+            return "ERROR: Tavily request timed out."
+
+        except requests.exceptions.RequestException as e:
+            return f"ERROR: Network request failed: {e}"
+
+        except Exception as e:
+            return (
+                f"ERROR: Tavily search failed: "
+                f"{type(e).__name__}: {e}"
+            )
