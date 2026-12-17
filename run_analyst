@@ -1,0 +1,246 @@
+
+import json
+import os
+import sys
+import time
+from pathlib import Path
+
+from dotenv import load_dotenv
+from crewai.project import load_crew
+
+
+# ============================================================
+# BOSS-AI — ANALYST ONLY
+# ============================================================
+
+PROJECT_DIR = Path(__file__).resolve().parent
+
+os.chdir(PROJECT_DIR)
+load_dotenv(PROJECT_DIR / ".env")
+
+CONFIG_PATH = PROJECT_DIR / "crew.jsonc"
+RESEARCH_FILE = PROJECT_DIR / "artifacts" / "research_report.md"
+BRIEF_FILE = PROJECT_DIR / "artifacts" / "analyst_brief.json"
+
+# Separate test output: original specification remains untouched.
+OUTPUT_FILE = (
+    PROJECT_DIR / "artifacts" / "requirements_specification_test.md"
+)
+
+
+def main():
+
+    started_at = time.time()
+
+    print("=" * 60)
+    print("BOSS-AI — ANALYST STANDALONE EXECUTION")
+    print("=" * 60)
+
+    # --------------------------------------------------------
+    # Environment
+    # --------------------------------------------------------
+
+    if not os.getenv("NVIDIA_NIM_API_KEY"):
+        raise EnvironmentError(
+            "NVIDIA_NIM_API_KEY is missing. Check your .env file."
+        )
+
+    print("[OK] NVIDIA NIM API key loaded")
+
+    # --------------------------------------------------------
+    # Input files
+    # --------------------------------------------------------
+
+    for path in (CONFIG_PATH, RESEARCH_FILE, BRIEF_FILE):
+        if not path.exists():
+            raise FileNotFoundError(
+                f"Required file not found: {path}"
+            )
+
+    # --------------------------------------------------------
+    # Load brief
+    # --------------------------------------------------------
+
+    with BRIEF_FILE.open("r", encoding="utf-8") as file:
+        brief = json.load(file)
+
+    required = {
+        "project_type",
+        "region",
+        "radius_km",
+        "services",
+        "target_audience",
+        "style_preferences",
+    }
+
+    missing = required - set(brief.keys())
+
+    if missing:
+        raise ValueError(
+            f"Missing brief fields: {sorted(missing)}"
+        )
+
+    # --------------------------------------------------------
+    # Load research report
+    # --------------------------------------------------------
+
+    research_report = RESEARCH_FILE.read_text(
+        encoding="utf-8-sig"
+    )
+
+    if not research_report.strip():
+        raise ValueError("Research Report is empty.")
+
+    print(
+        "[OK] Research Report loaded:",
+        len(research_report),
+        "characters"
+    )
+
+    # --------------------------------------------------------
+    # Load CrewAI configuration
+    # --------------------------------------------------------
+
+    crew, _ = load_crew(CONFIG_PATH)
+
+    analyst_task = next(
+        (
+            task for task in crew.tasks
+            if task.agent and task.agent.role == "Analyst"
+        ),
+        None
+    )
+
+    if analyst_task is None:
+        raise RuntimeError("Analyst task not found in crew.jsonc.")
+
+    analyst = analyst_task.agent
+
+    print("[OK] Analyst loaded")
+    print("Model:", analyst.llm.model)
+    print("Max tokens:", analyst.llm.max_tokens)
+    print("Timeout:", analyst.llm.timeout)
+
+    # --------------------------------------------------------
+    # Prepare inputs
+    # --------------------------------------------------------
+
+    task_inputs = {
+        "project_type": brief["project_type"],
+        "region": brief["region"],
+        "radius_km": brief["radius_km"],
+        "services": brief["services"],
+        "target_audience": brief["target_audience"],
+        "style_preferences": brief["style_preferences"],
+    }
+
+    analyst_task.interpolate_inputs_and_add_conversation_history(
+        task_inputs
+    )
+
+    # --------------------------------------------------------
+    # Research context
+    # --------------------------------------------------------
+
+    context = (
+        "# RESEARCH REPORT\n\n"
+        "Ниже приведён полный сохранённый отчёт Researcher. "
+        "Используй его как исследовательский контекст. "
+        "Не считай неподтверждённые сведения установленными фактами. "
+        "Сохраняй связь выводов с доступными источниками. "
+        "Если источник отсутствует или не подтверждает утверждение, "
+        "обозначай его как неподтверждённое.\n\n"
+        + research_report
+    )
+
+    print("\n" + "-" * 60)
+    print("Starting Analyst...")
+    print("Researcher will NOT be executed.")
+    print("Designer will NOT be executed.")
+    print("Original specification will NOT be overwritten.")
+    print("-" * 60)
+
+    # --------------------------------------------------------
+    # Execute Analyst only
+    # --------------------------------------------------------
+
+    result = analyst_task.execute_sync(
+        agent=analyst,
+        context=context,
+    )
+
+    # --------------------------------------------------------
+    # Save and verify output
+    # --------------------------------------------------------
+
+    output_text = str(result.raw).strip()
+
+    if not output_text:
+        raise RuntimeError("Analyst returned an empty result.")
+
+    OUTPUT_FILE.parent.mkdir(
+        parents=True,
+        exist_ok=True
+    )
+
+    OUTPUT_FILE.write_text(
+        output_text + "\n",
+        encoding="utf-8"
+    )
+
+    saved_text = OUTPUT_FILE.read_text(encoding="utf-8")
+
+    if not saved_text.strip():
+        raise RuntimeError("Saved specification is empty.")
+
+    # --------------------------------------------------------
+    # Basic completeness diagnostics
+    # --------------------------------------------------------
+
+    required_sections = [
+        "Краткое описание проекта",
+        "Целевая аудитория",
+        "Функциональные требования",
+        "Нефункциональные требования",
+        "MVP",
+        "риски",
+        "Designer",
+        "Coder",
+    ]
+
+    missing_sections = [
+        section for section in required_sections
+        if section.lower() not in saved_text.lower()
+    ]
+
+    elapsed = time.time() - started_at
+
+    print("\n" + "=" * 60)
+    print("ANALYST EXECUTION COMPLETED")
+    print("=" * 60)
+
+    print("Output:", OUTPUT_FILE)
+    print("Size:", OUTPUT_FILE.stat().st_size, "bytes")
+    print("Characters:", len(saved_text))
+    print("Agent:", result.agent)
+    print("Execution time:", round(elapsed, 1), "seconds")
+
+    if missing_sections:
+        print("\n[WARNING] Possible missing sections:")
+        for section in missing_sections:
+            print(" -", section)
+    else:
+        print("\n[OK] Basic section checks passed")
+
+    print("\nSpecification saved successfully.")
+
+
+if __name__ == "__main__":
+
+    try:
+        main()
+
+    except Exception as error:
+        print("\n[ANALYST ERROR]")
+        print(type(error).__name__ + ":", str(error))
+        sys.exit(1)
