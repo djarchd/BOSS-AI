@@ -1,0 +1,618 @@
+
+import json
+import os
+import time
+import uuid
+import math
+import threading
+import traceback
+
+from pathlib import Path
+from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlparse
+
+from crewai.project import load_crew
+
+
+# ============================================================
+# BOSS-AI CONFIGURATION
+# ============================================================
+
+PROJECT_DIR = Path(__file__).resolve().parent
+CONFIG_PATH = PROJECT_DIR / "crew.jsonc"
+
+HOST = "0.0.0.0"
+PORT = 8000
+
+MAX_BODY_SIZE = 1_000_000
+JOB_RETENTION_SECONDS = 24 * 60 * 60
+MAX_STORED_JOBS = 100
+
+REQUIRED_FIELDS = {
+    "project_type",
+    "region",
+    "radius_km",
+    "services",
+    "target_audience",
+}
+
+ARTIFACT_NAMES = [
+    "artifacts/research_report.md",
+    "artifacts/requirements_specification.md",
+    "artifacts/design_concepts.md",
+]
+
+
+# ============================================================
+# JOB STORAGE
+# ============================================================
+
+jobs = {}
+jobs_lock = threading.Lock()
+crew_lock = threading.Lock()
+
+
+def utc_now():
+    return datetime.now(timezone.utc).isoformat()
+
+
+def cleanup_old_jobs():
+    now = time.time()
+
+    with jobs_lock:
+        expired = [
+            job_id
+            for job_id, job in jobs.items()
+            if job["status"] in ("completed", "failed")
+            and now - job["created_at"] > JOB_RETENTION_SECONDS
+        ]
+
+        for job_id in expired:
+            del jobs[job_id]
+
+        # Keep storage bounded.
+        if len(jobs) > MAX_STORED_JOBS:
+            finished = sorted(
+                [
+                    (job_id, job)
+                    for job_id, job in jobs.items()
+                    if job["status"] in ("completed", "failed")
+                ],
+                key=lambda item: item[1]["created_at"]
+            )
+
+            excess = len(jobs) - MAX_STORED_JOBS
+
+            for job_id, _ in finished[:excess]:
+                jobs.pop(job_id, None)
+
+
+# ============================================================
+# VALIDATION
+# ============================================================
+
+def validate_brief(payload):
+
+    if not isinstance(payload, dict):
+        raise ValueError("Request body must be a JSON object.")
+
+    for key in ("researcher", "analyst", "designer"):
+        if key not in payload or not isinstance(payload[key], dict):
+            raise ValueError(f"Missing or invalid brief: {key}")
+
+    researcher = payload["researcher"]
+    analyst = payload["analyst"]
+    designer = payload["designer"]
+
+    briefs = [
+        ("Researcher", researcher),
+        ("Analyst", analyst),
+        ("Designer", designer),
+    ]
+
+    for name, brief in briefs:
+
+        missing = REQUIRED_FIELDS - set(brief.keys())
+
+        if missing:
+            raise ValueError(
+                f"{name}: missing fields: {sorted(missing)}"
+            )
+
+        radius = brief["radius_km"]
+
+        if (
+            isinstance(radius, bool)
+            or not isinstance(radius, (int, float))
+            or not math.isfinite(radius)
+            or radius <= 0
+        ):
+            raise ValueError(
+                f"{name}: radius_km must be a positive finite number."
+            )
+
+        if not isinstance(brief["services"], list):
+            raise ValueError(
+                f"{name}: services must be a list."
+            )
+
+        if not isinstance(brief["target_audience"], list):
+            raise ValueError(
+                f"{name}: target_audience must be a list."
+            )
+
+    if "style_preferences" in researcher:
+        raise ValueError(
+            "Researcher must not receive style_preferences."
+        )
+
+    if "style_preferences" not in analyst:
+        raise ValueError(
+            "Analyst: style_preferences missing."
+        )
+
+    if "style_preferences" not in designer:
+        raise ValueError(
+            "Designer: style_preferences missing."
+        )
+
+    for field in REQUIRED_FIELDS:
+
+        if researcher[field] != analyst[field]:
+            raise ValueError(
+                f"Researcher/Analyst mismatch: {field}"
+            )
+
+        if researcher[field] != designer[field]:
+            raise ValueError(
+                f"Researcher/Designer mismatch: {field}"
+            )
+
+    return researcher, analyst, designer
+
+
+# ============================================================
+# CREWAI EXECUTION
+# ============================================================
+
+def run_boss_ai(researcher, analyst, designer):
+
+    print("\n" + "=" * 60)
+    print("BOSS-AI EXECUTION STARTED")
+    print("=" * 60)
+
+    print("Project:", designer["project_type"])
+    print("Region:", designer["region"])
+    print("Radius:", designer["radius_km"], "km")
+
+    print("\nLoading CrewAI configuration...")
+
+    crew, default_inputs = load_crew(CONFIG_PATH)
+
+    print("[OK] CrewAI loaded")
+    print("Agents:", len(crew.agents))
+    print("Tasks:", len(crew.tasks))
+
+    crew_inputs = {
+        **default_inputs,
+        **researcher,
+        **analyst,
+        **designer,
+    }
+
+    print("\nInput data prepared.")
+    print("Researcher task does not reference style_preferences.")
+    print("Analyst and Designer receive style_preferences.")
+
+    print("\nLaunching agents...")
+    print("Researcher -> Analyst -> Designer")
+    print("-" * 60)
+
+    result = crew.kickoff(inputs=crew_inputs)
+
+    print("\n" + "=" * 60)
+    print("BOSS-AI EXECUTION COMPLETED")
+    print("=" * 60)
+
+    artifacts = []
+
+    for relative_path in ARTIFACT_NAMES:
+
+        path = PROJECT_DIR / relative_path
+
+        artifacts.append({
+            "file": relative_path,
+            "exists": path.exists(),
+            "size_bytes": path.stat().st_size if path.exists() else 0,
+        })
+
+    task_outputs = []
+
+    for index, task_output in enumerate(
+        getattr(result, "tasks_output", []),
+        start=1
+    ):
+        task_outputs.append({
+            "task_number": index,
+            "agent": str(getattr(task_output, "agent", "")),
+            "output": str(getattr(task_output, "raw", "")),
+        })
+
+    return {
+        "status": "success",
+        "message": "BOSS-AI execution completed.",
+        "project": designer["project_type"],
+        "region": designer["region"],
+        "artifacts": artifacts,
+        "tasks_output": task_outputs,
+        "final_output": str(getattr(result, "raw", "")),
+    }
+
+
+# ============================================================
+# BACKGROUND JOB WORKER
+# ============================================================
+
+def execute_job(job_id):
+
+    with jobs_lock:
+        job = jobs.get(job_id)
+
+        if not job:
+            return
+
+        job["status"] = "running"
+        job["started_at"] = utc_now()
+
+    print("\n[JOB STARTED]", job_id)
+
+    try:
+
+        # Only one CrewAI execution at a time.
+        # This protects shared artifact filenames.
+        with crew_lock:
+
+            result = run_boss_ai(
+                job["researcher"],
+                job["analyst"],
+                job["designer"]
+            )
+
+        with jobs_lock:
+            job = jobs.get(job_id)
+
+            if job:
+                job["status"] = "completed"
+                job["result"] = result
+                job["completed_at"] = utc_now()
+
+        print("\n[JOB COMPLETED]", job_id)
+
+    except Exception as e:
+
+        error_message = str(e)
+
+        print("\n[BOSS-AI ERROR]")
+        print(type(e).__name__ + ":", error_message)
+        traceback.print_exc()
+
+        with jobs_lock:
+            job = jobs.get(job_id)
+
+            if job:
+                job["status"] = "failed"
+                job["error"] = {
+                    "error_type": type(e).__name__,
+                    "message": error_message,
+                }
+                job["completed_at"] = utc_now()
+
+        print("\n[JOB FAILED]", job_id)
+
+
+# ============================================================
+# JOB CREATION
+# ============================================================
+
+def create_job(researcher, analyst, designer):
+
+    cleanup_old_jobs()
+
+    job_id = uuid.uuid4().hex
+
+    with jobs_lock:
+
+        active_jobs = [
+            job
+            for job in jobs.values()
+            if job["status"] in ("queued", "running")
+        ]
+
+        # One project at a time: the agents share output filenames.
+        if active_jobs:
+            raise RuntimeError(
+                "Another BOSS-AI job is already queued or running."
+            )
+
+        jobs[job_id] = {
+            "id": job_id,
+            "status": "queued",
+            "created_at": time.time(),
+            "created_at_iso": utc_now(),
+            "started_at": None,
+            "completed_at": None,
+            "researcher": researcher,
+            "analyst": analyst,
+            "designer": designer,
+            "result": None,
+            "error": None,
+        }
+
+    worker = threading.Thread(
+        target=execute_job,
+        args=(job_id,),
+        daemon=True,
+        name=f"BOSS-AI-{job_id[:8]}"
+    )
+
+    try:
+        worker.start()
+
+    except Exception:
+        with jobs_lock:
+            jobs.pop(job_id, None)
+        raise
+
+    return job_id
+
+
+# ============================================================
+# HTTP RESPONSE
+# ============================================================
+
+def send_json(handler, status_code, data):
+
+    body = json.dumps(
+        data,
+        ensure_ascii=False
+    ).encode("utf-8")
+
+    handler.send_response(status_code)
+
+    handler.send_header(
+        "Content-Type",
+        "application/json; charset=utf-8"
+    )
+
+    handler.send_header(
+        "Content-Length",
+        str(len(body))
+    )
+
+    handler.send_header("Cache-Control", "no-store")
+    handler.end_headers()
+
+    try:
+        handler.wfile.write(body)
+    except (BrokenPipeError, ConnectionResetError):
+        print("[HTTP] Client disconnected before response was delivered.")
+
+
+# ============================================================
+# HTTP SERVER
+# ============================================================
+
+class BriefReceiver(BaseHTTPRequestHandler):
+
+    def do_GET(self):
+
+        path = urlparse(self.path).path.rstrip("/")
+
+        # Health check
+        if path == "/health":
+
+            send_json(self, 200, {
+                "status": "online",
+                "service": "BOSS-AI",
+                "crewai": True,
+            })
+            return
+
+        # Job status
+        if path.startswith("/status/"):
+
+            job_id = path.split("/")[-1]
+
+            with jobs_lock:
+                job = jobs.get(job_id)
+
+                if not job:
+                    send_json(self, 404, {
+                        "status": "error",
+                        "message": "Job not found.",
+                    })
+                    return
+
+                response = {
+                    "job_id": job_id,
+                    "status": job["status"],
+                    "created_at": job["created_at_iso"],
+                    "started_at": job["started_at"],
+                    "completed_at": job["completed_at"],
+                }
+
+                if job["status"] == "failed":
+                    response["error"] = job["error"]
+
+            send_json(self, 200, response)
+            return
+
+        # Job result
+        if path.startswith("/result/"):
+
+            job_id = path.split("/")[-1]
+
+            with jobs_lock:
+                job = jobs.get(job_id)
+
+                if not job:
+                    send_json(self, 404, {
+                        "status": "error",
+                        "message": "Job not found.",
+                    })
+                    return
+
+                if job["status"] in ("queued", "running"):
+                    send_json(self, 409, {
+                        "status": job["status"],
+                        "message": "Job is not finished yet.",
+                        "job_id": job_id,
+                    })
+                    return
+
+                if job["status"] == "failed":
+                    send_json(self, 500, {
+                        "status": "failed",
+                        "job_id": job_id,
+                        "error": job["error"],
+                    })
+                    return
+
+                result = job["result"]
+
+            send_json(self, 200, result)
+            return
+
+        send_json(self, 404, {
+            "status": "error",
+            "message": "Endpoint not found.",
+        })
+
+    def do_POST(self):
+
+        path = urlparse(self.path).path.rstrip("/")
+
+        if path != "/brief":
+            send_json(self, 404, {
+                "status": "error",
+                "message": "Endpoint not found.",
+            })
+            return
+
+        try:
+
+            length = int(self.headers.get("Content-Length", 0))
+
+            if length <= 0 or length > MAX_BODY_SIZE:
+                raise ValueError("Invalid request body size.")
+
+            raw_body = self.rfile.read(length)
+            payload = json.loads(raw_body.decode("utf-8"))
+
+            print("\n=== INCOMING BRIEF ===")
+
+            researcher, analyst, designer = validate_brief(payload)
+
+            print("[OK] Brief validation passed")
+            print("Project:", researcher["project_type"])
+            print("Region:", researcher["region"])
+            print("Radius:", researcher["radius_km"], "km")
+            print("Services:", len(researcher["services"]))
+            print("Audience segments:", len(researcher["target_audience"]))
+
+            print("\n=== STYLE PREFERENCES ===")
+            print("Researcher:", "style_preferences" in researcher)
+            print("Analyst:", "style_preferences" in analyst)
+            print("Designer:", "style_preferences" in designer)
+
+            job_id = create_job(
+                researcher,
+                analyst,
+                designer
+            )
+
+            print("\n[JOB QUEUED]", job_id)
+
+            send_json(self, 202, {
+                "status": "queued",
+                "message": "BOSS-AI job accepted.",
+                "job_id": job_id,
+                "status_url": f"/status/{job_id}",
+                "result_url": f"/result/{job_id}",
+            })
+
+        except ValueError as e:
+
+            send_json(self, 400, {
+                "status": "error",
+                "error_type": type(e).__name__,
+                "message": str(e),
+            })
+
+        except RuntimeError as e:
+
+            send_json(self, 409, {
+                "status": "error",
+                "error_type": type(e).__name__,
+                "message": str(e),
+            })
+
+        except Exception as e:
+
+            print("\n[HTTP ERROR]")
+            print(type(e).__name__ + ":", str(e))
+            traceback.print_exc()
+
+            send_json(self, 500, {
+                "status": "error",
+                "error_type": type(e).__name__,
+                "message": str(e),
+            })
+
+    def log_message(self, format, *args):
+        print("[HTTP]", format % args)
+
+
+# ============================================================
+# START SERVER
+# ============================================================
+
+if __name__ == "__main__":
+
+    print("=" * 60)
+    print("BOSS-AI BACKGROUND CREWAI SERVER")
+    print("=" * 60)
+
+    print("Project:", PROJECT_DIR)
+    print("Config:", CONFIG_PATH)
+
+    if not CONFIG_PATH.exists():
+        raise FileNotFoundError(
+            f"crew.jsonc not found: {CONFIG_PATH}"
+        )
+
+    # Set working directory once, before any background jobs.
+    os.chdir(PROJECT_DIR)
+
+    server = ThreadingHTTPServer(
+        (HOST, PORT),
+        BriefReceiver
+    )
+
+    print("\nServer started.")
+    print("Health:  http://localhost:8000/health")
+    print("Submit:  POST http://localhost:8000/brief")
+    print("Status:  GET  http://localhost:8000/status/{job_id}")
+    print("Result:  GET  http://localhost:8000/result/{job_id}")
+
+    print("\nBackground execution enabled.")
+    print("One CrewAI project at a time.")
+    print("\nWaiting for n8n requests...")
+
+    try:
+        server.serve_forever()
+
+    except KeyboardInterrupt:
+        print("\nServer stopped.")
+        server.server_close()
